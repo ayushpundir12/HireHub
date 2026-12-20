@@ -223,8 +223,8 @@ frontend/
 
 ```bash
 # Clone the repo
-git clone https://github.com/yourusername/hirehub.git
-cd hirehub/backend
+git clone https://github.com/ayushpundir12/HireHub.git
+cd HireHub
 
 # Create virtual environment
 python -m venv venv
