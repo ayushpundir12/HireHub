@@ -11,7 +11,6 @@ urlpatterns = [
 
     # OAuth auth
     path('oauth/callback/',   views.oauth_callback,   name='oauth-callback'),
-    path('verify-phone/',     views.verify_phone_only,name='verify-phone-only'),
 
     # Shared
     path('me/',               views.me,               name='me'),

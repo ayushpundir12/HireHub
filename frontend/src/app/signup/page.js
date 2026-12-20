@@ -53,7 +53,7 @@ export default function SignupPage() {
       return;
     }
 
-    toast.success('Account created! Please verify your email and phone.');
+    toast.success('Account created! Please verify your email.');
     router.push('/verify');
   };
 

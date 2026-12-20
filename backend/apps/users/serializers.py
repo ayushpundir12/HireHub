@@ -12,13 +12,13 @@ class UserSerializer(serializers.ModelSerializer):
             'locality',
             'phone_number', 'lat', 'lng',
             'avatar_url', 'created_at', 'updated_at',
-            'is_email_verified', 'is_number_verified',
+            'is_email_verified',
         ]
 
         # Security: fields the user should NEVER be able to edit via API
         read_only_fields = [
             'id', 'email', 'created_at', 'updated_at',
-            'role', 'is_email_verified', 'is_number_verified',
+            'role', 'is_email_verified',
         ]
 
 
@@ -28,12 +28,11 @@ class SignupSerializer(serializers.Serializer):
     email = serializers.EmailField()
     password = serializers.CharField(min_length=8, write_only=True)
     full_name = serializers.CharField(max_length=100)
-    phone_number=serializers.CharField(max_length=15)
+    phone_number = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
 
 
 class VerifySerializer(serializers.Serializer):
     email_otp = serializers.CharField(min_length=6, max_length=6)
-    phone_otp = serializers.CharField(min_length=6, max_length=6)
 
     
 class ProfileUpdateSerializer(serializers.ModelSerializer):

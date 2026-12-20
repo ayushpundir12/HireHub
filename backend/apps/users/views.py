@@ -22,9 +22,10 @@ from .serializers import (
     SignupSerializer,
     VerifySerializer,
 )
-from .tasks import send_verification_email, send_phone_otp
+from .tasks import send_verification_email
 
 import logging
+import time
 
 from .permissions import IsFullyVerified, IsEmailVerified
 
@@ -32,6 +33,29 @@ logger = logging.getLogger(__name__)
 
 # ── Supabase admin client (uses service role key) ──
 supabase = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_ROLE_KEY)
+
+
+def _is_transient_network_error(exc):
+    """Return True if an exception looks like a transient DNS or connection failure."""
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in ('getaddrinfo failed', '11001', 'connecterror', 'timed out', 'connection reset')
+    )
+
+
+def _call_with_retry(fn, retries=2, delay=0.5):
+    """Retry a callable briefly on transient DNS/network errors."""
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries and _is_transient_network_error(exc):
+                time.sleep(delay * (attempt + 1))
+                continue
+            raise last_exc
 
 
 # ──────────────────────────────────────────────
@@ -46,53 +70,105 @@ def signup(request):
     1. Validate input
     2. Create the user in Supabase Auth
     3. Create a matching Django profile
-    4. Fire off an email verification OTP (async via Celery)
+    4. Fire off an email verification OTP
     """
     serializer = SignupSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
     
+    email = data['email'].strip().lower()
+    phone = data.get('phone_number')
+    if phone:
+        phone = phone.strip()
+    if not phone:
+        phone = None
+
+    # Check for existing records first to give clean, readable error messages
+    if User.objects.filter(email=email).exists():
+        return Response(
+            {'error': 'An account with this email already exists. Please log in.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if phone and User.objects.filter(phone_number=phone).exists():
+        return Response(
+            {'error': 'An account with this phone number already exists.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    sb_user = None
+    user = None
+
     try:
         # Create user in Supabase Auth
-        sb_response = supabase.auth.admin.create_user({
-            'email': data['email'],
+        sb_response = _call_with_retry(lambda: supabase.auth.admin.create_user({
+            'email': email,
             'password': data['password'],
             'email_confirm': True,  # Auto-confirm in Supabase; we handle actual verification via OTP
-        })
+        }))
 
         sb_user = sb_response.user
 
-        try:
-            user = User.objects.create(
-                id=sb_user.id,
-                email=data['email'],
-                full_name=data['full_name'],
-                phone_number=data['phone_number'],
-            )
-        except Exception as django_error:
-            supabase.auth.admin.delete_user(sb_user.id)
-            raise django_error
+        user = User.objects.create(
+            id=sb_user.id,
+            email=email,
+            full_name=data['full_name'],
+            phone_number=phone,
+        )
 
-        sign_in = supabase.auth.sign_in_with_password({
-            'email': data['email'],
+        sign_in = _call_with_retry(lambda: supabase.auth.sign_in_with_password({
+            'email': email,
             'password': data['password']
-        })
+        }))
 
-        # Send verification OTPs asynchronously (email + phone)
-        send_verification_email.delay(str(user.id), user.email)
-        send_phone_otp.delay(str(user.id), data['phone_number'])
+        # Send verification OTP (non-blocking / error-tolerant)
+        try:
+            send_verification_email.delay(str(user.id), user.email)
+        except Exception as mail_err:
+            logger.error(f"Failed to send verification email for {email}: {mail_err}")
 
         return Response({
-            'message': 'Account created. Check your email and phone for verification codes.',
+            'message': 'Account created. Check your email for a verification code.',
             'user_id': str(user.id),
             'access_token': sign_in.session.access_token,
+            'refresh_token': sign_in.session.refresh_token,
+            'user': UserSerializer(user).data,
             'next_step': 'verify'
         }, status=status.HTTP_201_CREATED)
 
     except Exception as e:
-        logger.error(f"Signup failed for {data['email']}: {e}")
+        logger.error(f"Signup failed for {email}: {e}")
+
+        # Cleanup if partial creation happened
+        if user:
+            try:
+                user.delete()
+            except Exception:
+                pass
+        if sb_user:
+            try:
+                supabase.auth.admin.delete_user(sb_user.id)
+            except Exception:
+                pass
+
+        error_msg = str(e)
+        if 'already registered' in error_msg.lower() or 'already exists' in error_msg.lower():
+            return Response(
+                {'error': 'An account with this email already exists. Please log in.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if _is_transient_network_error(e):
+            return Response(
+                {
+                    'error': 'Unable to reach Supabase authentication servers (DNS/network error). Please check your internet connection or try switching DNS to 1.1.1.1 / 8.8.8.8.',
+                    'detail': error_msg,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
         return Response(
-            {'error': 'Signup failed. Please try again.', 'detail': str(e)},
+            {'error': 'Signup failed. Please try again.', 'detail': error_msg},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
@@ -138,27 +214,17 @@ def oauth_callback(request):
             }
         )
 
-        # If user already exists, update any missing fields
         if created:
-
             return Response({
-                'message':'Account via OAuth created successfully',
-                'user_id':str(user.id),
-                'is_new':True,
-                'next_step':'verify_phone',
-                'access_token':access_token,                
-            },status=status.HTTP_201_CREATED)
+                'message': 'Account via OAuth created successfully',
+                'user_id': str(user.id),
+                'is_new': True,
+                'next_step': 'home',
+                'access_token': access_token,
+                'user': UserSerializer(user).data,
+            }, status=status.HTTP_201_CREATED)
 
         else:
-            # Returning OAuth user
-            if not user.is_number_verified:
-                return Response({
-                    'message':    'Please verify your phone number.',
-                    'is_new':     False,
-                    'next_step':  'verify_phone',
-                    'access_token': access_token,
-                })
-
             return Response({
                 'message':      'Login successful.',
                 'is_new':       False,
@@ -174,53 +240,60 @@ def oauth_callback(request):
         )
 
 
+def _resolve_verification_user(request):
+    """Return the authenticated user or look up the user by email from request data."""
+    if request.user and request.user.is_authenticated:
+        return request.user
+    email = request.data.get('email')
+    if email:
+        return User.objects.filter(email=email.strip().lower()).first()
+    return None
+
+
+def _verify_email_otp(user, email_otp):
+    """Validate and consume the cached email OTP, returning an error dict if invalid."""
+    if user.is_email_verified:
+        return {}
+
+    cached = cache.get(f"otp:email:{user.id}")
+    if cached is None:
+        return {'email_otp': 'OTP has expired. Please request a new one.'}
+    if email_otp != cached:
+        return {'email_otp': 'Invalid email OTP.'}
+
+    user.is_email_verified = True
+    user.save(update_fields=['is_email_verified', 'updated_at'])
+    cache.delete(f"otp:email:{user.id}")
+    return {}
+
+
 # ──────────────────────────────────────────────
 #  POST /api/v1/auth/verify-email/
 # ──────────────────────────────────────────────
 
-# apps/users/views.py
-
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def verify(request):
-    "single end point to verify eamil and phone number"
-    email_otp=request.data.get('email_otp')
-    phone_otp=request.data.get('phone_otp')
-
-    if not email_otp or not phone_otp:
+    """Single endpoint to verify email via OTP."""
+    user = _resolve_verification_user(request)
+    if not user:
         return Response(
-            {'error':'Please provide both email and phone OTPs'},
-            status= status.HTTP_400_BAD_REQUEST
-        
+            {'error': 'Authentication required. Please log in or provide your email.'},
+            status=status.HTTP_401_UNAUTHORIZED
         )
 
-    user_id=request.user.id
-    email_otp_cached=cache.get(f"otp:email:{user_id}")
-    phone_otp_cached=cache.get(f"phone_otp:{user_id}")
+    email_otp = request.data.get('email_otp')
+    if not email_otp:
+        return Response(
+            {'error': 'Please provide the email OTP.'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
 
-    errors={}
-
-    if not email_otp_cached:
-        errors['email_otp']='OTP has expired. Please request a new one.'
-    elif email_otp != email_otp_cached:
-        errors['email_otp']='Invalid OTP. Please try again.'
-    
-    if not phone_otp_cached:
-        errors['phone_otp']='OTP has expired. Please request a new one.'
-    elif phone_otp != phone_otp_cached:
-        errors['phone_otp']='Invalid OTP. Please try again.'
-    
+    errors = _verify_email_otp(user, email_otp)
     if errors:
-        return Response(errors,status=status.HTTP_400_BAD_REQUEST)
+        return Response(errors, status=status.HTTP_400_BAD_REQUEST)
 
-    request.user.is_email_verified = True
-    request.user.is_number_verified = True
-    request.user.save(update_fields=['is_email_verified', 'is_number_verified'])
-
-    cache.delete(f"otp:email:{user_id}")
-    cache.delete(f"phone_otp:{user_id}")
-    
-    return Response({'message':'Email and phone number verified successfully.'})
+    return Response({'message': 'Email verified successfully.'})
         
 
 
@@ -289,77 +362,41 @@ def me(request):
 
 # ──────────────────────────────────────────────
 #  POST /api/v1/auth/verify-account/
-#  Verify BOTH email and phone OTP on the same page
+#  Verify email OTP
 # ──────────────────────────────────────────────
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def verify_account(request):
     """
-    Verify both email and phone in a single request.
+    Verify email via OTP. Accepts an authenticated user or an email fallback.
 
     Expects:
         {
             "email_otp": "123456",
-            "phone_otp": "654321"
+            "email": "user@example.com"  // optional if authenticated
         }
-
-    Either field can be omitted if that channel is already verified.
     """
-    user = request.user
-    email_otp = request.data.get('email_otp')
-    phone_otp = request.data.get('phone_otp')
-    errors = {}
-    updated_fields = []
-
-    # ── Email verification ──
-    if email_otp:
-        if user.is_email_verified:
-            pass  # already verified, skip
-        else:
-            cached = cache.get(f"otp:email:{user.id}")
-            if cached is None:
-                errors['email_otp'] = 'OTP has expired. Please request a new one.'
-            elif email_otp != cached:
-                errors['email_otp'] = 'Invalid email OTP.'
-            else:
-                user.is_email_verified = True
-                updated_fields.append('is_email_verified')
-                cache.delete(f"otp:email:{user.id}")
-
-    # ── Phone verification ──
-    if phone_otp:
-        if user.is_number_verified:
-            pass  # already verified, skip
-        else:
-            cached = cache.get(f"phone_otp:{user.id}")
-            if cached is None:
-                errors['phone_otp'] = 'OTP has expired. Please request a new one.'
-            elif phone_otp != cached:
-                errors['phone_otp'] = 'Invalid phone OTP.'
-            else:
-                user.is_number_verified = True
-                updated_fields.append('is_number_verified')
-                cache.delete(f"phone_otp:{user.id}")
-
-    # Return errors if any OTP failed
-    if errors:
-        return Response({'errors': errors}, status=status.HTTP_400_BAD_REQUEST)
-
-    if not email_otp and not phone_otp:
+    user = _resolve_verification_user(request)
+    if not user:
         return Response(
-            {'error': 'Provide at least one of email_otp or phone_otp.'},
+            {'error': 'Authentication required. Please log in or provide your email.'},
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    email_otp = request.data.get('email_otp')
+    if not email_otp:
+        return Response(
+            {'error': 'Provide email_otp.'},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    # Persist changes
-    if updated_fields:
-        updated_fields.append('updated_at')
-        user.save(update_fields=updated_fields)
+    errors = _verify_email_otp(user, email_otp)
+    if errors:
+        return Response({'errors': errors}, status=status.HTTP_400_BAD_REQUEST)
 
     return Response({
         'message': 'Verification successful.',
         'is_email_verified': user.is_email_verified,
-        'is_number_verified': user.is_number_verified,
     })
 
 
@@ -367,85 +404,33 @@ def verify_account(request):
 #  POST /api/v1/auth/resend-otp/
 # ──────────────────────────────────────────────
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def resend_otp(request):
     """
-    Resend OTP for email, phone, or both.
+    Resend OTP for email. Accepts an authenticated user or an email fallback.
 
     Expects:
-        { "type": "email" | "phone" | "both" }
+        { "type": "email", "email": "user@example.com" }
     """
-    user = request.user
-    otp_type = request.data.get('type', 'both')
-
-    if otp_type in ('email', 'both') and not user.is_email_verified:
-        send_verification_email.delay(str(user.id), user.email)
-
-    if otp_type in ('phone', 'both') and not user.is_number_verified:
-        if user.phone_number:
-            send_phone_otp.delay(str(user.id), user.phone_number)
-        else:
-            return Response(
-                {'error': 'No phone number on file. Update your profile first.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-    return Response({'message': f'OTP(s) resent for: {otp_type}.'})
-
-
-# apps/users/views.py
-@api_view(['POST'])
-@permission_classes([IsAuthenticated])
-def verify_phone_only(request):
-    
-    """
-    For OAuth users who only need phone verification
-    Email is already verified by Google/Facebook
-    """
-    phone_number = request.data.get('phone_number')
-    phone_otp    = request.data.get('phone_otp')
-
-    # Step 1 — if no OTP yet, send it first
-    if not phone_otp:
-        if not phone_number:
-            return Response(
-                {'error': 'Phone number required.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        request.user.phone_number = phone_number
-        request.user.save(update_fields=['phone_number'])
-
-        send_phone_otp.delay(str(request.user.id), phone_number)
-
-        return Response({
-            'message': 'OTP sent to your phone number.'
-        })
-
-    # Step 2 — verify OTP
-    user_id    = str(request.user.id)
-    cached_otp = cache.get(f"phone_otp:{user_id}")
-
-    if not cached_otp:
+    user = _resolve_verification_user(request)
+    if not user:
         return Response(
-            {'error': 'OTP expired. Please request a new one.'},
-            status=status.HTTP_400_BAD_REQUEST
+            {'error': 'Authentication required. Please log in or provide your email.'},
+            status=status.HTTP_401_UNAUTHORIZED,
         )
 
-    if cached_otp != phone_otp:
-        return Response(
-            {'error': 'Invalid OTP.'},
-            status=status.HTTP_400_BAD_REQUEST
-        )
+    if not user.is_email_verified:
+        try:
+            send_verification_email.delay(str(user.id), user.email)
+        except Exception as mail_err:
+            logger.error(f"Failed to resend verification email for {user.email}: {mail_err}")
+            return Response(
+                {'error': 'Failed to send verification email. Please try again.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
-    request.user.is_number_verified = True
-    request.user.save(update_fields=['is_number_verified'])
-    cache.delete(f"phone_otp:{user_id}")
+    return Response({'message': 'OTP resent to your email.'})
 
-    return Response({
-        'message': 'Phone verified. You can now access the platform.',
-        'user':    UserSerializer(request.user).data
-    })
 
 @api_view(['POST'])
 @permission_classes([IsFullyVerified])

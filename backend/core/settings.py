@@ -1,6 +1,8 @@
 from pathlib import Path
 from dotenv import load_dotenv
+from urllib.parse import urlparse
 import os
+import socket
 import dj_database_url
 
 load_dotenv()
@@ -109,39 +111,62 @@ CORS_ALLOWED_ORIGINS = [
 ]
 CORS_ALLOW_CREDENTIALS = True
 
-# ── Celery ────────────────────────────────────────────────
-CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL')
-CELERY_RESULT_BACKEND = os.getenv('REDIS_URL')
+# ── Celery & Cache ─────────────────────────────────────────
+REDIS_URL = os.getenv('REDIS_URL')
+
+
+def _is_redis_reachable(redis_url):
+    """Return True if a Redis URL is set and its host:port accepts a TCP connection."""
+    if not redis_url:
+        return False
+    try:
+        parsed = urlparse(redis_url)
+        if not parsed.hostname:
+            return False
+        with socket.create_connection((parsed.hostname, parsed.port or 6379), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+if _is_redis_reachable(REDIS_URL):
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': REDIS_URL,
+        }
+    }
+    CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL') or REDIS_URL
+    CELERY_RESULT_BACKEND = REDIS_URL
+else:
+    # Fall back to FileBasedCache and in-memory eager Celery when Redis is
+    # missing or unreachable (e.g., local dev or expired Upstash instance).
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+            'LOCATION': BASE_DIR / '.cache',
+        }
+    }
+    CELERY_BROKER_URL = 'memory://'
+    CELERY_TASK_ALWAYS_EAGER = True
+    CELERY_TASK_EAGER_PROPAGATES = True
+
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
-
-# Add this line to fix the startup warning
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 
-# ── Redis Cache ───────────────────────────────────────────
-# ── Redis Cache ───────────────────────────────────────────
-CACHES = {
-    'default': {
-        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
-        'LOCATION': os.getenv('REDIS_URL'),
-        # Remove the entire 'OPTIONS' dictionary here
-        'OPTIONS': {
-            'CLIENT_CLASS': 'django_redis.client.DefaultClient',
-            'CONNECTION_POOL_KWARGS': {
-                'ssl_cert_reqs': None,
-            },}
 
+# ── Email (SendGrid / Console Fallback) ────────────────────
+SENDGRID_API_KEY = os.getenv('SENDGRID_API_KEY')
+DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', 'noreply@hirehub.com')
 
+if SENDGRID_API_KEY:
+    ANYMAIL = {
+        'SENDGRID_API_KEY': SENDGRID_API_KEY,
     }
-}
-
-
-# ── Email (SendGrid) ──────────────────────────────────────
-ANYMAIL = {
-    'SENDGRID_API_KEY': os.getenv('SENDGRID_API_KEY'),
-}
-EMAIL_BACKEND = 'anymail.backends.sendgrid.EmailBackend'
-DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL')
+    EMAIL_BACKEND = 'anymail.backends.sendgrid.EmailBackend'
+else:
+    EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
 
 # ── RazorPay ────────────────────────────────────────────────
 RAZORPAY_KEY_ID     = os.getenv('RAZORPAY_KEY_ID')
@@ -168,11 +193,6 @@ USE_TZ = True
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-
-# ── Twilio ────────────────────────────────────────────────
-TWILIO_ACCOUNT_SID = os.getenv('TWILIO_ACCOUNT_SID')
-TWILIO_AUTH_TOKEN = os.getenv('TWILIO_AUTH_TOKEN')
-TWILIO_PHONE_NUMBER = os.getenv('TWILIO_PHONE_NUMBER')
 
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')

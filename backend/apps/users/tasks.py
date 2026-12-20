@@ -5,7 +5,6 @@ from django.conf import settings
 import random
 import string
 import logging
-from twilio.rest import Client
 
 logger = logging.getLogger(__name__)
 
@@ -38,28 +37,9 @@ def send_verification_email(self, user_id: str, email: str):
             fail_silently=False,
         )
         logger.info(f"Verification email sent to {email}")
+        print(f"\n========================================\n[HIREHUB OTP] Code for {email}: {otp}\n========================================\n")
     except Exception as exc:
         logger.error(f"Failed to send verification email to {email}: {exc}")
-        raise self.retry(exc=exc)
-
-
-
-@shared_task(bind=True, max_retries=3, default_retry_delay=60)
-def send_phone_otp(self, user_id: str, phone_number: str):
-    otp = generate_otp()
-    
-    # Store in Redis — 10 min expiry
-    cache.set(f"phone_otp:{user_id}", otp, timeout=600)
-    
-    try:
-        client = Client(
-            settings.TWILIO_ACCOUNT_SID,
-            settings.TWILIO_AUTH_TOKEN
-        )
-        client.messages.create(
-            body=f"Your HireHub verification code is: {otp}",
-            from_=settings.TWILIO_PHONE_NUMBER,
-            to=phone_number  # must include country code e.g. +971501234567
-        )
-    except Exception as exc:
-        raise self.retry(exc=exc)
+        print(f"\n========================================\n[HIREHUB OTP] Code for {email}: {otp}\n========================================\n")
+        if not settings.DEBUG:
+            raise self.retry(exc=exc)

@@ -5,10 +5,17 @@ import { supabase } from '@/lib/supabase';
 import { apiGet, apiPost } from '@/lib/api';
 
 const AuthContext = createContext({});
+const PENDING_VERIFY_EMAIL_KEY = 'hirehub_pending_verify_email';
+
+function getStoredPendingEmail() {
+  if (typeof window === 'undefined') return null;
+  return sessionStorage.getItem(PENDING_VERIFY_EMAIL_KEY);
+}
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [session, setSession] = useState(null);
+  const [pendingVerifyEmail, setPendingVerifyEmail] = useState(null);
   const [loading, setLoading] = useState(true);
 
   // Fetch Django profile
@@ -25,6 +32,7 @@ export function AuthProvider({ children }) {
     const initAuth = async () => {
       const { data: { session: currentSession } } = await supabase.auth.getSession();
       setSession(currentSession);
+      setPendingVerifyEmail(getStoredPendingEmail());
 
       if (currentSession) {
         await fetchProfile();
@@ -54,19 +62,28 @@ export function AuthProvider({ children }) {
 
   // Sign up with email/password
   const signUp = async (email, password, fullName, phoneNumber) => {
+    const normalizedEmail = email.trim().toLowerCase();
     const { data, error } = await apiPost('/auth/signup/', {
-      email,
+      email: normalizedEmail,
       password,
       full_name: fullName,
       phone_number: phoneNumber,
     });
 
-    if (!error && data?.access_token) {
-      // Set the session manually with the token from our backend
-      await supabase.auth.setSession({
-        access_token: data.access_token,
-        refresh_token: '',
-      });
+    if (!error) {
+      if (typeof window !== 'undefined') {
+        sessionStorage.setItem(PENDING_VERIFY_EMAIL_KEY, normalizedEmail);
+      }
+      setPendingVerifyEmail(normalizedEmail);
+      if (data?.access_token && data?.refresh_token) {
+        await supabase.auth.setSession({
+          access_token: data.access_token,
+          refresh_token: data.refresh_token,
+        });
+      }
+      if (data?.user) {
+        setUser(data.user);
+      }
     }
 
     return { data, error };
@@ -109,25 +126,33 @@ export function AuthProvider({ children }) {
     return { data, error };
   };
 
-  // Verify OTP (email + phone)
-  const verifyOtp = async (emailOtp, phoneOtp) => {
-    return apiPost('/auth/verify-account/', {
-      email_otp: emailOtp,
-      phone_otp: phoneOtp,
-    });
-  };
+  // Verify OTP (email only)
+  const verifyOtp = async (emailOtp, emailOverride) => {
+    const email = emailOverride?.trim().toLowerCase() || user?.email || getStoredPendingEmail();
+    const payload = { email_otp: emailOtp };
+    if (email) payload.email = email;
 
-  // Verify phone only (OAuth users)
-  const verifyPhoneOnly = async (phoneNumber, phoneOtp) => {
-    const body = {};
-    if (phoneNumber) body.phone_number = phoneNumber;
-    if (phoneOtp) body.phone_otp = phoneOtp;
-    return apiPost('/auth/verify-phone/', body);
+    const result = await apiPost('/auth/verify-account/', payload);
+    if (!result.error) {
+      if (typeof window !== 'undefined') {
+        sessionStorage.removeItem(PENDING_VERIFY_EMAIL_KEY);
+      }
+      setPendingVerifyEmail(null);
+      setUser((prev) => (prev ? { ...prev, is_email_verified: true } : prev));
+      const { data: { session: currentSession } } = await supabase.auth.getSession();
+      if (currentSession) {
+        await fetchProfile();
+      }
+    }
+    return result;
   };
 
   // Resend OTP
-  const resendOtp = async (type = 'both') => {
-    return apiPost('/auth/resend-otp/', { type });
+  const resendOtp = async (type = 'email', emailOverride) => {
+    const email = emailOverride?.trim().toLowerCase() || user?.email || getStoredPendingEmail();
+    const payload = { type };
+    if (email) payload.email = email;
+    return apiPost('/auth/resend-otp/', payload);
   };
 
   // Logout
@@ -146,18 +171,19 @@ export function AuthProvider({ children }) {
     user,
     session,
     loading,
+    pendingVerifyEmail,
     signUp,
     login,
     loginWithGoogle,
     handleOAuthCallback,
     verifyOtp,
-    verifyPhoneOnly,
     resendOtp,
     logout,
     fetchProfile,
+    setUser,
     isAuthenticated: !!session && !!user,
     isPro: user?.role === 'pro',
-    isVerified: user?.is_email_verified && user?.is_number_verified,
+    isVerified: !!user?.is_email_verified,
   };
 
   return (

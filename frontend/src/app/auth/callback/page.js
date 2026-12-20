@@ -44,9 +44,7 @@ export default function AuthCallbackPage() {
           return;
         }
 
-        if (data.next_step === 'verify_phone') {
-          window.location.href = '/verify-phone';
-        } else if (data.user) {
+        if (data.user) {
           // Fully verified returning user — hard redirect so AuthContext re-inits
           window.location.href = '/browse';
         } else {
