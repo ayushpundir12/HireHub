@@ -222,36 +222,41 @@ frontend/
 ### Backend
 
 ```bash
-# Clone the repo
+
+# Clone repository
 git clone https://github.com/ayushpundir12/HireHub.git
 cd HireHub
 
+# Enter backend
+cd backend
+
 # Create virtual environment
 python -m venv venv
-venv\Scripts\activate        # Windows
-source venv/bin/activate     # Mac/Linux
+
+# Windows PowerShell
+.\venv\Scripts\Activate.ps1
+
+# macOS/Linux
+source venv/bin/activate
 
 # Install dependencies
 pip install -r requirements.txt
 
-# Create .env file
+# Configure environment
 cp .env.example .env
-# Fill in your keys (see Environment Variables section)
 
 # Run migrations
 python manage.py migrate
 
-# Start server
+# Start Django
 python manage.py runserver
 
-# Start Celery worker (separate terminal)
-celery -A core worker --loglevel=info
 ```
 
 ### Frontend
 
 ```bash
-cd hirehub/frontend
+cd HireHub/frontend
 npm install
 npm run dev
 ```
