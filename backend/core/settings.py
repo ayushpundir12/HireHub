@@ -182,7 +182,7 @@ SUPABASE_JWT_SECRET = os.getenv('SUPABASE_JWT_SECRET')
 
 # ── Static Files ──────────────────────────────────────────
 STATIC_URL = 'static/'
-STATIC_ROOT = BASE_DIR / 'staticfiles'
+STATIC_ROOT = BASE_DIR /'staticfiles'
 STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
 
 # ── Internationalisation ──────────────────────────────────
