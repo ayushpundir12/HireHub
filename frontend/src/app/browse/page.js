@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect,Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { apiGet } from '@/lib/api';
 import { CATEGORIES } from '@/lib/constants';
@@ -8,7 +8,7 @@ import ProCard from '@/components/ProCard';
 import { Search, SlidersHorizontal, X, Loader2 } from 'lucide-react';
 import styles from './browse.module.css';
 
-export default function BrowsePage() {
+function BrowseContent() {
   const searchParams = useSearchParams();
   const [pros, setPros] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -214,5 +214,13 @@ export default function BrowsePage() {
         </div>
       </div>
     </div>
+  );
+}
+
+export default function BrowsePage() {
+  return (
+    <Suspense fallback={<p>Loading...</p>}>
+      <BrowseContent />
+    </Suspense>
   );
 }
