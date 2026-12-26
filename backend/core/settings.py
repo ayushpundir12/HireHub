@@ -105,10 +105,9 @@ REST_FRAMEWORK = {
     ],
 }
 
-CORS_ALLOWED_ORIGINS = [
-    'http://localhost:3000',
-    'https://hire-hub-five-bice.vercel.app/',
-]
+CORS_ALLOWED_ORIGINS = os.getenv(
+    'CORS_ALLOWED_ORIGINS', 'http://localhost:3000'
+).split(',')
 CORS_ALLOW_CREDENTIALS = True
 
 # ── Celery & Cache ─────────────────────────────────────────
