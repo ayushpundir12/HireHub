@@ -246,7 +246,7 @@ pip install -r requirements.txt
 cp .env.example .env
 
 # Run migrations
-python manage.py migrate
+python manage.py migrate --noinput && (celery -A core worker --loglevel=info --pool=solo & gunicorn core.wsgi:application --bind 0.0.0.0:$PORT)
 
 # Start Django
 python manage.py runserver
