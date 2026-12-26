@@ -105,9 +105,9 @@ REST_FRAMEWORK = {
     ],
 }
 
-# ── CORS ──────────────────────────────────────────────────
 CORS_ALLOWED_ORIGINS = [
-    'http://localhost:3000',    # Next.js dev server
+    'http://localhost:3000',
+    'https://hire-hub-five-bice.vercel.app/',
 ]
 CORS_ALLOW_CREDENTIALS = True
 
